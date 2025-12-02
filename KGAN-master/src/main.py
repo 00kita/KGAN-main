@@ -25,6 +25,12 @@ def parse_args():
 
 
 if __name__ == '__main__':
+    # 保持可复现性
+    import numpy as np
+    import tensorflow as tf
+
+    np.random.seed(2020)
+    tf.set_random_seed(2020)
     args = parse_args()
 
     print("=======================================")
