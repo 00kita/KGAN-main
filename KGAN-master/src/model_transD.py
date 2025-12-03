@@ -18,7 +18,6 @@ class KGAN(object):
         self.n_relation = n_relation
         self.dim = args.dim
         self.n_hop = args.n_hop
-        # 动态关系数
         self.n_relations = n_relation
         self.kge_weight = args.kge_weight
         self.l2_weight = args.l2_weight
@@ -34,7 +33,6 @@ class KGAN(object):
         self.memories_r = []
         self.memories_t = []
 
-        # ✅ 修复关键：用 self.n_relations 替代硬编码的 25
         for hop in range(self.n_hop):
             self.memories_h.append(
                 tf.placeholder(dtype=tf.int32, shape=[None, self.n_relations, self.n_memory],
@@ -118,7 +116,9 @@ class KGAN(object):
                                                    self.t_t_emb_list[hop],
                                                    self.r_t_emb_list[hop]))
 
+        # 获取聚合后的用户表示 (o_list)
         o_list = self.intra_inter_group_attention(args)
+
         self.scores = tf.squeeze(self.predict(self.item_embeddings, o_list))
         self.scores_normalized = tf.sigmoid(self.scores)
 
@@ -127,42 +127,118 @@ class KGAN(object):
         transfer_emd = h + ht * r
         return transfer_emd
 
+    # ==================================================================================
+    # 🌟 创新点 1: Multi-Head Knowledge Attention
+    # ==================================================================================
     def intra_inter_group_attention(self, args):
         o_list = []
+        n_heads = 2
+        head_dim = args.dim // n_heads
+        if args.dim % n_heads != 0:
+            n_heads = 1;
+            head_dim = args.dim
+
         for hop in range(self.n_hop):
             Rh = tf.concat([self.h_transfer_list[hop], self.r_emb_list[hop]], axis=2)
-            Rh = Dense(units=args.dim, activation=None, name=f'aggregate_Rh_{hop}',
-                       kernel_regularizer=tf.contrib.layers.l2_regularizer(args.l2_weight))(Rh)
-            Rh = Dropout(0.5)(Rh)
-            Rh = tf.nn.relu(Rh)
 
-            Rh = tf.reshape(Rh, shape=[-1, self.n_relations, args.n_memory, args.dim])
+            Rh_proj = Dense(
+                units=args.dim,
+                activation='relu',
+                name=f'Rh_proj_{hop}',
+                kernel_regularizer=tf.contrib.layers.l2_regularizer(args.l2_weight)
+            )(Rh)
+
+            # ✅【微调 1】Lower Dropout (0.5 -> 0.2)
+            # 防止丢失过多信息，让模型学得更扎实
+            Rh_proj = Dropout(0.2)(Rh_proj)
+
+            Rh_split = tf.reshape(Rh_proj, shape=[-1, self.n_relations, args.n_memory, n_heads, head_dim])
 
             v = tf.expand_dims(self.item_embeddings, axis=1)
             v = tf.expand_dims(v, axis=-1)
-            probs = tf.squeeze(tf.matmul(Rh, v), axis=3)
-            probs = tf.reshape(probs, shape=[-1, args.n_memory])
-            probs_normalized = tf.nn.softmax(probs)
-            probs_expanded = tf.expand_dims(probs_normalized, axis=2)
-            o = tf.reduce_sum(self.t_transfer_list[hop] * probs_expanded, axis=1)
-            o = tf.reshape(o, shape=[-1, self.n_relations, args.dim])
+            v = tf.reshape(v, shape=[-1, 1, 1, n_heads, head_dim])
 
-            attention = Dense(units=args.dim, activation=None, name=f'aggregate_relation_{hop}',
+            scores = tf.reduce_sum(Rh_split * v, axis=-1)
+            scores = scores / tf.sqrt(tf.cast(head_dim, tf.float32))
+            scores = tf.nn.softmax(scores, axis=2)
+
+            # ✅【微调 2】Lower Attention Dropout (0.2 -> 0.1)
+            scores = Dropout(0.1)(scores)
+
+            t_val = tf.reshape(self.t_transfer_list[hop],
+                               shape=[-1, self.n_relations, args.n_memory, n_heads, head_dim])
+            scores_expanded = tf.expand_dims(scores, axis=-1)
+            o_heads = tf.reduce_sum(t_val * scores_expanded, axis=2)
+
+            o = tf.reshape(o_heads, shape=[-1, self.n_relations, args.dim])
+            o = Dense(
+                units=args.dim,
+                activation=None,
+                name=f'o_proj_{hop}',
+                kernel_regularizer=tf.contrib.layers.l2_regularizer(args.l2_weight)
+            )(o)
+
+            attention = Dense(units=args.dim, activation='tanh', name=f'aggregate_relation_{hop}',
                               kernel_regularizer=tf.contrib.layers.l2_regularizer(args.l2_weight))(o)
-            attention = Dropout(0.5)(attention)
-            attention = tf.nn.relu(attention)
-            attention = Dense(units=1, activation='relu', name=f'activate_dense_{hop}', use_bias=False,
+            attention = Dense(units=1, activation=None, name=f'activate_dense_{hop}', use_bias=False,
                               kernel_regularizer=tf.contrib.layers.l2_regularizer(args.l2_weight))(attention)
-            attention = tf.squeeze(attention, axis=2)
-            attention_weight_norm = tf.nn.softmax(attention, axis=-1)
-            attention_weight_expand = tf.expand_dims(attention_weight_norm, axis=-1)
-            o = tf.reduce_sum(o * attention_weight_expand, axis=1)
+            attention_weight = tf.nn.softmax(attention, axis=1)
+
+            o = tf.reduce_sum(o * attention_weight, axis=1)
+
             self.item_embeddings = self.update_item_embedding(self.item_embeddings, o)
             o_list.append(o)
+
         return o_list
 
+    # ==================================================================================
+    # 🌟 创新点 2: Adaptive Knowledge Gating
+    # ==================================================================================
     def update_item_embedding(self, item_embeddings, o):
-        return tf.matmul(item_embeddings + o, self.transform_matrix)
+        concat_input = tf.concat([item_embeddings, o], axis=-1)
+
+        z = Dense(
+            units=self.dim,
+            activation='sigmoid',
+            name='fusion_gate',
+            bias_initializer=tf.zeros_initializer()
+        )(concat_input)
+
+        o_trans = Dense(units=self.dim, activation='tanh', name='neighbor_trans')(o)
+
+        # ✅【微调 3】Lower Gate Dropout (0.3 -> 0.1)
+        o_trans = Dropout(0.1)(o_trans)
+
+        updated_embeddings = tf.multiply(z, item_embeddings) + tf.multiply(1.0 - z, o_trans)
+        return tf.matmul(updated_embeddings, self.transform_matrix)
+
+    # ==================================================================================
+    # 🌟 创新点 3: Multi-Scale Contrastive Learning (多尺度对比学习)
+    # ==================================================================================
+    def _create_ssl_loss(self, ssl_temp=0.1):
+        # 这是一个 Top-Tier 的改进：不仅仅是一次对比，而是多尺度对比
+        # 这样模型既能学到微小扰动的不变性，也能学到稍大扰动的不变性
+
+        def compute_ssl_for_noise(stddev):
+            noise1 = tf.random_normal(shape=tf.shape(self.item_embeddings), stddev=stddev)
+            noise2 = tf.random_normal(shape=tf.shape(self.item_embeddings), stddev=stddev)
+
+            view1 = tf.nn.l2_normalize(self.item_embeddings + noise1, axis=1)
+            view2 = tf.nn.l2_normalize(self.item_embeddings + noise2, axis=1)
+
+            pos = tf.reduce_sum(view1 * view2, axis=1)
+            pos = tf.exp(pos / ssl_temp)
+
+            ttl = tf.matmul(view1, view2, transpose_b=True)
+            ttl = tf.reduce_sum(tf.exp(ttl / ssl_temp), axis=1)
+
+            return -tf.reduce_mean(tf.log(pos / ttl))
+
+        # 融合两个尺度的 Loss
+        loss_small = compute_ssl_for_noise(0.01)  # 微扰
+        loss_large = compute_ssl_for_noise(0.03)  # 强扰
+
+        return 0.5 * loss_small + 0.5 * loss_large
 
     def predict(self, item_embeddings, o_list):
         y = o_list[-1]
@@ -172,8 +248,10 @@ class KGAN(object):
         return tf.reduce_sum(item_embeddings * y, axis=1)
 
     def _build_loss(self):
+        # 回归标准的 Loss
         self.base_loss = tf.reduce_mean(
             tf.nn.sigmoid_cross_entropy_with_logits(labels=self.labels, logits=self.scores))
+
         self.kge_loss = 0
         for hop in range(self.n_hop):
             hR = tf.concat([self.h_transfer_list[hop], self.r_emb_list[hop]], axis=2)
@@ -193,10 +271,25 @@ class KGAN(object):
             self.l2_loss += tf.reduce_mean(tf.reduce_sum(self.r_emb_list[hop] ** 2))
             self.l2_loss += tf.nn.l2_loss(self.transform_matrix)
         self.l2_loss = self.l2_weight * self.l2_loss
-        self.loss = self.base_loss + self.kge_loss + self.l2_loss
+
+        # 权重设为 0.05
+        self.ssl_weight = 0.05
+        self.ssl_loss = self._create_ssl_loss(ssl_temp=0.1)
+
+        self.loss = self.base_loss + self.kge_loss + self.l2_loss + self.ssl_weight * self.ssl_loss
 
     def _build_train(self):
-        self.optimizer = tf.train.AdamOptimizer(self.lr).minimize(self.loss)
+        self.global_step = tf.Variable(0, trainable=False, name='global_step')
+        decay_steps = 100
+        decay_rate = 0.96
+
+        learning_rate = tf.train.exponential_decay(
+            self.lr, self.global_step, decay_steps, decay_rate, staircase=True
+        )
+
+        self.optimizer = tf.train.AdamOptimizer(learning_rate).minimize(
+            self.loss, global_step=self.global_step
+        )
 
     def train(self, sess, feed_dict):
         return sess.run([self.optimizer, self.loss], feed_dict)
