@@ -1,6 +1,8 @@
 import argparse
 from data_loader import load_data
 from train import train
+import numpy as np
+import tensorflow as tf
 
 
 def parse_args():
@@ -21,14 +23,18 @@ def parse_args():
     parser.add_argument('--show_topk', type=bool, default=True, help='Whether to show Top-K metrics.')
     parser.add_argument('--show_loss', type=bool, default=False, help='Whether to print training loss each step.')
 
+    # ✅ [NEW] 新增置信度机制参数
+    # alpha: 越大越信任语义相似度（稳定），越小越信任 Gate（灵活）。推荐默认 0.9 以防崩塌。
+    parser.add_argument('--conf_alpha', type=float, default=0.9,
+                        help='Weight of semantic consistency in confidence fusion.')
+    # lambda: 正则项系数。推荐 0.1。
+    parser.add_argument('--conf_lambda', type=float, default=0.1, help='Weight of confidence regularization.')
+
     return parser.parse_args()
 
 
 if __name__ == '__main__':
     # 保持可复现性
-    import numpy as np
-    import tensorflow as tf
-
     np.random.seed(2020)
     tf.set_random_seed(2020)
     args = parse_args()
@@ -45,6 +51,9 @@ if __name__ == '__main__':
     args.n_relations = n_relation
     print(f"🔧 Auto-set n_relations = {args.n_relations}")
     print(f"📊 n_entity = {n_entity}, train_size = {len(train_data)}, test_size = {len(test_data)}")
+
+    # 打印新增参数信息
+    print(f"⚙️  Confidence Params: Alpha={args.conf_alpha}, Lambda={args.conf_lambda}")
 
     print("=======================================")
     print("🚀 Start training KGAN ...")

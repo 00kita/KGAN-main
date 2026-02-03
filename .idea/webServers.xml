@@ -3,7 +3,7 @@
   <component name="WebServers">
     <option name="servers">
       <webServer id="c4f66be5-bfc6-4335-9b5a-2d2af45f67a2" name="3090">
-        <fileTransfer rootFolder="/opt" accessType="SFTP" host="connect.nmb2.seetacloud.com" port="33758" sshConfigId="4f51f0fa-f4f5-44a1-adac-f789c585e399" sshConfig="root@connect.nmb2.seetacloud.com:33758 password">
+        <fileTransfer rootFolder="/opt" accessType="SFTP" host="connect.nmb2.seetacloud.com" port="49362" sshConfigId="4f51f0fa-f4f5-44a1-adac-f789c585e399" sshConfig="root@connect.nmb2.seetacloud.com:49362 password">
           <advancedOptions>
             <advancedOptions dataProtectionLevel="Private" keepAliveTimeout="0" passiveMode="true" shareSSLContext="true" />
           </advancedOptions>
