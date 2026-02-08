@@ -17,18 +17,21 @@ def parse_args():
     parser.add_argument('--l2_weight', type=float, default=1e-6, help='Weight of L2 loss.')
     parser.add_argument('--lr', type=float, default=0.001, help='Learning rate.')
     parser.add_argument('--batch_size', type=int, default=1024, help='Batch size.')
-    parser.add_argument('--n_epoch', type=int, default=20, help='Number of epochs.')
+    parser.add_argument('--n_epoch', type=int, default=100, help='Number of epochs.')
     parser.add_argument('--n_relations', type=int, default=25, help='(Will be auto-corrected based on dataset)')
     parser.add_argument('--using_all_hops', type=bool, default=True, help='Whether to use all hops for prediction.')
     parser.add_argument('--show_topk', type=bool, default=True, help='Whether to show Top-K metrics.')
     parser.add_argument('--show_loss', type=bool, default=False, help='Whether to print training loss each step.')
 
-    # ✅ [NEW] 新增置信度机制参数
-    # alpha: 越大越信任语义相似度（稳定），越小越信任 Gate（灵活）。推荐默认 0.9 以防崩塌。
-    parser.add_argument('--conf_alpha', type=float, default=0.9,
-                        help='Weight of semantic consistency in confidence fusion.')
-    # lambda: 正则项系数。推荐 0.1。
-    parser.add_argument('--conf_lambda', type=float, default=0.1, help='Weight of confidence regularization.')
+    # === 置信度与因果推断参数 ===
+    # conf_alpha: 控制语义(Semantic)与门控(Gate)的融合比例
+    parser.add_argument('--conf_alpha', type=float, default=0.5, help='Weight of semantic consistency.')
+
+    # ✅ [NEW] causal_lambda: 因果正则化系数 (新增参数)
+    parser.add_argument('--causal_lambda', type=float, default=0.0, help='Weight of causal regularization.')
+
+    # 保留旧参数定义以防报错（虽然模型可能不用了）
+    parser.add_argument('--conf_lambda', type=float, default=0.0, help='(Deprecated) Old regularization weight.')
 
     return parser.parse_args()
 
@@ -52,10 +55,10 @@ if __name__ == '__main__':
     print(f"🔧 Auto-set n_relations = {args.n_relations}")
     print(f"📊 n_entity = {n_entity}, train_size = {len(train_data)}, test_size = {len(test_data)}")
 
-    # 打印新增参数信息
-    print(f"⚙️  Confidence Params: Alpha={args.conf_alpha}, Lambda={args.conf_lambda}")
+    # 打印关键参数
+    print(f"⚙️  Params: LR={args.lr}, Alpha={args.conf_alpha}, Causal_Lambda={args.causal_lambda}")
 
     print("=======================================")
-    print("🚀 Start training KGAN ...")
+    print("🚀 Start training KGAN (Causal Enhanced) ...")
 
     train(args, data_info, args.show_loss)

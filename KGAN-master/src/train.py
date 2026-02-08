@@ -26,7 +26,7 @@ def train(args, data_info, show_loss):
     # 初始化最佳记录变量
     best_test_auc = 0.0
     best_epoch = 0
-    patience = 5  # 早停机制
+    patience = 10  # 早停机制
     counter = 0
 
     with tf.Session() as sess:

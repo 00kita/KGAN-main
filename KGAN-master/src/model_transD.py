@@ -2,7 +2,6 @@ import tensorflow as tf
 import numpy as np
 from sklearn.metrics import roc_auc_score
 
-# 尝试适配不同版本的 Keras 导入
 try:
     from tensorflow.keras.layers import Dense, Dropout
 except ImportError:
@@ -30,14 +29,12 @@ class KGAN(object):
         self.n_memory = args.n_memory
         self.using_all_hops = args.using_all_hops
 
-        # === 置信度超参数 ===
-        # 建议设为 0.5，让神经网络和语义一致性平等贡献
-        self.conf_alpha = getattr(args, 'conf_alpha', 0.5)
+        # 0.6 是经验上的黄金比例
+        self.conf_alpha = getattr(args, 'conf_alpha', 0.6)
 
     def _build_inputs(self):
         self.items = tf.placeholder(dtype=tf.int32, shape=[None], name="items")
         self.labels = tf.placeholder(dtype=tf.float32, shape=[None], name="labels")
-        # 移除 global_step，回归简单稳定
 
         self.memories_h = []
         self.memories_r = []
@@ -132,36 +129,53 @@ class KGAN(object):
         # 1. 计算置信度
         self._build_confidence(self.user_embeddings, self.item_embeddings)
 
-        # 2. 计算原始 KGAN 分数 (Logits)
+        # 2. 预测: Final_Score = Sigmoid(KGAN) * Confidence
         self.scores = tf.squeeze(self.predict(self.item_embeddings, o_list))
-
-        # 3. ✅【核心修正】概率融合
-        # Final_Prob = Sigmoid(KGAN_Score) * Confidence
-        # 如果 Confidence 低，最终概率就被压低，这才是正确的“过滤”方式
         self.scores_normalized = tf.sigmoid(self.scores) * self.confidence
 
     def _build_confidence(self, user_emb, item_emb):
-        # 语义一致性
+        # A. 语义先验
         u_norm = tf.nn.l2_normalize(user_emb, axis=1)
         i_norm = tf.nn.l2_normalize(item_emb, axis=1)
         cosine_sim = tf.reduce_sum(tf.multiply(u_norm, i_norm), axis=1)
         self.p_semantic = (cosine_sim + 1.0) / 2.0
 
-        # 门控机制
-        concat_input = tf.concat([user_emb, item_emb], axis=1)
+        # B. [NEW] 全特征交互门控 (Full Interaction Gate)
+        # 1. Hadamard Product (对应位相乘): 捕捉特征共现
+        element_wise_product = tf.multiply(user_emb, item_emb)
+        # 2. Absolute Difference (绝对差值): 捕捉距离
+        abs_difference = tf.abs(user_emb - item_emb)
+
+        # Input: [U, I, U*I, |U-I|] -> 信息量极大丰富
+        concat_input = tf.concat([user_emb, item_emb, element_wise_product, abs_difference], axis=1)
+
+        # 增大网络容量
         hidden_gate = Dense(
-            units=32, activation='relu', name='gate_hidden',
+            units=128,  # 加宽
+            activation='relu',
+            name='gate_hidden',
             kernel_regularizer=tf.contrib.layers.l2_regularizer(self.l2_weight)
         )(concat_input)
+
+        # 增大 Dropout 防止过拟合
+        hidden_gate = Dropout(0.4)(hidden_gate)
+
+        # ✅ [关键] Bias 初始化 Trick
+        # 将 Bias 初始化为 4.0，使得 Sigmoid(0 * w + 4.0) ≈ 0.98
+        # 这保证了 epoch 0 时，confidence 接近 1，KGAN 可以正常热身
         gate_logit = Dense(
-            units=1, activation=None, name='gate_output',
+            units=1,
+            activation=None,
+            name='gate_output',
+            bias_initializer=tf.constant_initializer(4.0),
             kernel_regularizer=tf.contrib.layers.l2_regularizer(self.l2_weight)
         )(hidden_gate)
+
         self.p_gate = tf.squeeze(tf.sigmoid(gate_logit))
 
-        # 简单的线性融合，固定 Alpha，不搞花哨的动态衰减
+        # C. 融合
         raw_confidence = self.conf_alpha * self.p_semantic + (1.0 - self.conf_alpha) * self.p_gate
-        self.confidence = tf.maximum(raw_confidence, 0.01)  # 保持一个极小值防止全0
+        self.confidence = tf.maximum(raw_confidence, 0.1)
 
     def _calc(self, h, t, r):
         ht = tf.reduce_sum(h * t, axis=2, keepdims=True)
@@ -174,7 +188,7 @@ class KGAN(object):
             Rh = tf.concat([self.h_transfer_list[hop], self.r_emb_list[hop]], axis=2)
             Rh = Dense(units=args.dim, activation=None, name=f'aggregate_Rh_{hop}',
                        kernel_regularizer=tf.contrib.layers.l2_regularizer(args.l2_weight))(Rh)
-            Rh = Dropout(0.5)(Rh)
+            Rh = Dropout(0.5)(Rh)  # KGAN 原有 Dropout
             Rh = tf.nn.relu(Rh)
 
             Rh = tf.reshape(Rh, shape=[-1, self.n_relations, args.n_memory, args.dim])
@@ -213,17 +227,11 @@ class KGAN(object):
         return tf.reduce_sum(item_embeddings * y, axis=1)
 
     def _build_loss(self):
-        # ✅【核心修正】手动计算 Cross Entropy
-        # 因为我们的 scores_normalized 是 (Sigmoid * Conf)，不再是标准的 Logits，不能用 tf.nn.sigmoid_cross_entropy
-
         epsilon = 1e-9
-        # y * -log(p) + (1-y) * -log(1-p)
         p = tf.clip_by_value(self.scores_normalized, epsilon, 1.0 - epsilon)
+        base_loss = - (self.labels * tf.log(p) + (1.0 - self.labels) * tf.log(1.0 - p))
+        self.base_loss = tf.reduce_mean(base_loss)
 
-        loss_term = - (self.labels * tf.log(p) + (1.0 - self.labels) * tf.log(1.0 - p))
-        self.base_loss = tf.reduce_mean(loss_term)
-
-        # KGE Loss (保持不变)
         self.kge_loss = 0
         for hop in range(self.n_hop):
             hR = tf.concat([self.h_transfer_list[hop], self.r_emb_list[hop]], axis=2)
@@ -247,7 +255,6 @@ class KGAN(object):
         self.loss = self.base_loss + self.kge_loss + self.l2_loss
 
     def _build_train(self):
-        # 梯度裁剪 (保持，这是好东西)
         optimizer = tf.train.AdamOptimizer(self.lr)
         grads_and_vars = optimizer.compute_gradients(self.loss)
         clipped_grads = [(tf.clip_by_norm(grad, 5.0), var) for grad, var in grads_and_vars if grad is not None]
